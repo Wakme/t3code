@@ -25,9 +25,12 @@ interface OpenSessionCallView extends CallViewBase {
   readonly providerSessionId: ProviderSessionId;
   readonly model: string;
   readonly cwd: string | null;
+  readonly initialNativeThreadId: string | undefined;
 }
 
-interface EnsureThreadCallView extends CallViewBase {}
+interface EnsureThreadCallView extends CallViewBase {
+  readonly forceNewNativeThread: boolean | undefined;
+}
 
 interface ResumeThreadCallView extends CallViewBase {
   readonly providerThreadId: ProviderThreadId;

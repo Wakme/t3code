@@ -441,7 +441,7 @@ export const layer: Layer.Layer<
         modelSelection,
       });
       const existingSession = context.providerSession;
-      const session = yield* sessions.open({
+      const session = yield* sessions.openForRollback({
         threadId: input.threadId,
         providerSessionId: providerThread.providerSessionId,
         modelSelection,
@@ -489,11 +489,22 @@ export const layer: Layer.Layer<
       const snapshot =
         runsToRollback.length === 0 || providerNeverStarted
           ? { providerThread }
-          : yield* session.rollbackThread({
-              providerThread,
-              target: rollbackTarget,
-              providerThreadTurns,
-            });
+          : Option.isSome(session)
+            ? yield* session.value.rollbackThread({
+                providerThread,
+                target: rollbackTarget,
+                providerThreadTurns,
+              })
+            : {
+                providerThread: {
+                  ...providerThread,
+                  nativeThreadRef: null,
+                  nativeConversationHeadRef: null,
+                  nativeMetadata: null,
+                  goal: null,
+                  status: "not_loaded" as const,
+                },
+              };
       if (restoreFiles) {
         yield* checkpoints.restore({ targets: restoreTargets, scopes: [scope, ...repositories] });
       }

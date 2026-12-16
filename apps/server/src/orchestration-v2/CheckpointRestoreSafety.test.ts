@@ -7,6 +7,7 @@ import {
   EventId,
   NodeId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2Subagent,
   ProjectId,
   ProviderDriverKind,
@@ -171,6 +172,8 @@ const initGitRepo = (cwd: string, files: Record<string, string>) =>
 const makeRealGitRollbackLayer = (options: {
   readonly worktreesDir: string;
   readonly instanceId: ProviderInstanceId;
+  readonly capabilities?: OrchestrationV2ProviderCapabilities;
+  readonly onOpenSession?: () => Effect.Effect<void>;
   readonly onRollbackThread?: () => Effect.Effect<void>;
 }) => {
   const databaseLayer = SqlitePersistence.layerMemory;
@@ -217,6 +220,10 @@ const makeRealGitRollbackLayer = (options: {
       makeRollbackAdapter({
         instanceId: options.instanceId,
         driver: DRIVER,
+        ...(options.capabilities === undefined ? {} : { capabilities: options.capabilities }),
+        ...(options.onOpenSession === undefined
+          ? {}
+          : { onOpenSession: () => options.onOpenSession!() }),
         ...(options.onRollbackThread === undefined
           ? {}
           : { onRollbackThread: () => options.onRollbackThread!() }),
@@ -918,6 +925,74 @@ it.effect(
         });
         assert.isTrue(yield* fs.exists(path.join(worktreePath, ".git")));
         assert.equal(yield* fs.readFileString(path.join(worktreePath, ".env.local")), "SECRET=1\n");
+        assert.equal(
+          yield* fs.readFileString(path.join(worktreePath, "README.md")),
+          "checkpoint\n",
+        );
+      }).pipe(Effect.provide(layerTest));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "restores workspace files on a cold non-truncating rollback without opening the provider session",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-v2-restore-cold-lazy-" }),
+      );
+      const repoDir = path.join(parent, "repo");
+      const worktreesDir = path.join(parent, "worktrees");
+      const worktreePath = path.join(worktreesDir, "repo", "feature");
+      const threadId = ThreadId.make("restore-cold-lazy");
+      const providerThreadId = ProviderThreadId.make("restore-cold-lazy-provider");
+      const instanceId = ProviderInstanceId.make("restore-cold-lazy-instance");
+      const checkpointId = CheckpointId.make("restore-cold-lazy-checkpoint");
+      const scopeId = CheckpointScopeId.make("restore-cold-lazy-scope");
+      let openCount = 0;
+      const layerTest = makeRealGitRollbackLayer({
+        worktreesDir,
+        instanceId,
+        capabilities: {
+          ...CodexProviderCapabilities,
+          checkpointing: {
+            ...CodexProviderCapabilities.checkpointing,
+            providerCanRollbackConversation: false,
+          },
+        },
+        onOpenSession: () => Effect.sync(() => void (openCount += 1)),
+      });
+
+      yield* Effect.gen(function* () {
+        const git = yield* initGitRepo(repoDir, { "README.md": "start\n" });
+        yield* fs.makeDirectory(path.dirname(worktreePath), { recursive: true });
+        yield* git("worktree", "add", "-b", "feature", worktreePath);
+        yield* fs.writeFileString(path.join(worktreePath, "README.md"), "checkpoint\n");
+        yield* seedRealGitRollbackThread({
+          prefix: "cold-lazy",
+          threadId,
+          projectId: ProjectId.make("restore-cold-lazy-project"),
+          workspaceRoot: repoDir,
+          instanceId,
+          providerThreadId,
+          providerSessionId: ProviderSessionId.make("restore-cold-lazy-session"),
+          scopeId,
+          checkpointId,
+          worktreePath,
+          branch: "feature",
+        });
+        yield* fs.writeFileString(path.join(worktreePath, "README.md"), "dirty\n");
+
+        yield* (yield* CheckpointRollbackService.CheckpointRollbackServiceV2).execute({
+          threadId,
+          providerThreadId,
+          checkpointId,
+          scopeId,
+          restoreFiles: true,
+        });
+
+        assert.equal(openCount, 0);
         assert.equal(
           yield* fs.readFileString(path.join(worktreePath, "README.md")),
           "checkpoint\n",

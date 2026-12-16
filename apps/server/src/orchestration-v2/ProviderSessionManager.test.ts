@@ -2805,3 +2805,93 @@ it.effect(
       }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1000, unloads })), Effect.scoped);
     }),
 );
+
+it.effect(
+  "openForRollback skips cold open for non-truncating providers while preserving validation, live reuse, and truncating open",
+  () =>
+    Effect.gen(function* () {
+      const seedThread = (fixtureName: string) =>
+        Effect.gen(function* () {
+          const idAllocator = yield* IdAllocator.IdAllocatorV2;
+          const projectId = yield* idAllocator.allocate.project({ fixtureName });
+          const threadId = yield* idAllocator.allocate.thread({ fixtureName, projectId });
+          const providerSessionId = yield* idAllocator.allocate.providerSession({
+            providerInstanceId: modelSelection.instanceId,
+            threadId,
+          });
+          yield* (yield* EventSink.EventSinkV2).write({
+            events: [
+              yield* makeThreadCreatedEvent({ idAllocator, threadId, now: yield* DateTime.now }),
+            ],
+          });
+          return {
+            threadId,
+            providerSessionId,
+            modelSelection,
+            runtimePolicy,
+            expectedDriver: CODEX_DRIVER,
+          };
+        });
+
+      const lazyState = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const input = yield* seedThread("psm-lazy-rollback");
+
+        assert.isTrue(Option.isNone(yield* manager.openForRollback(input)));
+        assert.equal((yield* Ref.get(lazyState)).openCount, 0);
+        assert.isFalse(yield* manager.isLive(input.providerSessionId));
+
+        assert.equal(
+          (yield* manager
+            .openForRollback({
+              ...input,
+              runtimePolicy: {
+                ...runtimePolicy,
+                cwd: "/path/that/does/not/exist/t3-lazy-rollback",
+              },
+            })
+            .pipe(Effect.flip))._tag,
+          "ProviderWorkspaceMissingError",
+        );
+        assert.equal(
+          (yield* manager
+            .openForRollback({ ...input, expectedDriver: ProviderDriverKind.make("claudeAgent") })
+            .pipe(Effect.flip))._tag,
+          "ProviderSessionOpenError",
+        );
+        assert.equal((yield* Ref.get(lazyState)).openCount, 0);
+
+        const live = yield* manager.open(input);
+        const warm = yield* manager.openForRollback(input);
+        assert.isTrue(Option.isSome(warm));
+        if (Option.isSome(warm)) assert.equal(warm.value.providerSessionId, live.providerSessionId);
+        assert.equal((yield* Ref.get(lazyState)).openCount, 1);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state: lazyState,
+            capabilities: {
+              ...ExclusiveCapabilities,
+              checkpointing: {
+                ...ExclusiveCapabilities.checkpointing,
+                providerCanRollbackConversation: false,
+              },
+            },
+          }),
+        ),
+        Effect.scoped,
+      );
+
+      const truncatingState = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const input = yield* seedThread("psm-truncating-rollback");
+        assert.isTrue(Option.isSome(yield* manager.openForRollback(input)));
+        assert.equal((yield* Ref.get(truncatingState)).openCount, 1);
+      }).pipe(
+        Effect.provide(layerTest({ state: truncatingState, capabilities: CodexCapabilities })),
+        Effect.scoped,
+      );
+    }),
+);

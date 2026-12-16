@@ -24,11 +24,12 @@ import type { Calls } from "./Calls.ts";
 export interface StoryProviderConfig {
   readonly driver?: string;
   readonly capabilities?: Partial<
-    Omit<OrchestrationV2ProviderCapabilities, "turns" | "threads" | "sessions">
+    Omit<OrchestrationV2ProviderCapabilities, "turns" | "threads" | "sessions" | "checkpointing">
   > & {
     readonly turns?: Partial<OrchestrationV2ProviderCapabilities["turns"]>;
     readonly threads?: Partial<OrchestrationV2ProviderCapabilities["threads"]>;
     readonly sessions?: Partial<OrchestrationV2ProviderCapabilities["sessions"]>;
+    readonly checkpointing?: Partial<OrchestrationV2ProviderCapabilities["checkpointing"]>;
   };
   readonly scriptOpenSession?: boolean;
   readonly scriptEnsureThread?: boolean;
@@ -70,6 +71,10 @@ const capabilitiesOf = (config: StoryProviderConfig): OrchestrationV2ProviderCap
   sessions: { ...CodexProviderCapabilities.sessions, ...config.capabilities?.sessions },
   threads: { ...CodexProviderCapabilities.threads, ...config.capabilities?.threads },
   turns: { ...CodexProviderCapabilities.turns, ...config.capabilities?.turns },
+  checkpointing: {
+    ...CodexProviderCapabilities.checkpointing,
+    ...config.capabilities?.checkpointing,
+  },
 });
 
 /** A provider whose every operation parks as a pending call until the story answers it. */
@@ -103,6 +108,7 @@ export const make = (input: {
           providerSessionId: session.providerSessionId,
           model: session.modelSelection.model,
           cwd: session.runtimePolicy.cwd,
+          initialNativeThreadId: session.initialNativeThreadId,
         });
       }
       const now = yield* DateTime.now;
@@ -189,9 +195,12 @@ export const make = (input: {
           ? { backgroundTasksEndWithProcess: true as const }
           : {}),
         events: Stream.fromQueue(events),
-        ensureThread: Effect.fn("Story.StubAdapter.ensureThread")(function* ({ threadId }) {
+        ensureThread: Effect.fn("Story.StubAdapter.ensureThread")(function* ({
+          threadId,
+          forceNewNativeThread,
+        }) {
           if (input.config.scriptEnsureThread) {
-            yield* calls.suspend("ensureThread", { ...base, threadId });
+            yield* calls.suspend("ensureThread", { ...base, threadId, forceNewNativeThread });
           }
           return newProviderThread(threadId, now, null);
         }),

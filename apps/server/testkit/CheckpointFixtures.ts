@@ -181,6 +181,9 @@ export function makeRollbackAdapter(options: {
   readonly instanceId: ProviderInstanceId;
   readonly driver?: ProviderDriverKind;
   readonly capabilities?: OrchestrationV2ProviderCapabilities;
+  readonly onOpenSession?: (
+    input: ProviderAdapter.ProviderAdapterOpenSessionInput,
+  ) => Effect.Effect<void>;
   readonly onRollbackThread?: (
     input: ProviderAdapter.ProviderAdapterRollbackThreadInput,
   ) => Effect.Effect<void>;
@@ -194,6 +197,9 @@ export function makeRollbackAdapter(options: {
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
     openSession: (openInput) =>
       Effect.gen(function* () {
+        if (options.onOpenSession !== undefined) {
+          yield* options.onOpenSession(openInput);
+        }
         const now = yield* DateTime.now;
         return {
           instanceId: options.instanceId,

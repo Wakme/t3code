@@ -261,18 +261,32 @@ export const ProviderSessionManagerV2Error = Schema.Union([
 ]);
 export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error.Type;
 
+interface ProviderSessionOpenInput {
+  readonly threadId: ThreadId;
+  readonly providerSessionId: ProviderSessionId;
+  readonly modelSelection: ModelSelection;
+  readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
+  readonly expectedDriver?: ProviderDriverKind;
+  readonly resumeFromSession?: OrchestrationV2ProviderSession;
+  readonly initialNativeThreadId?: string;
+  readonly initialProviderItemIdentityVersion?: 2;
+}
+
 export interface ProviderSessionManagerV2Shape {
   readonly shutdown: Effect.Effect<void>;
-  readonly open: (input: {
-    readonly threadId: ThreadId;
-    readonly providerSessionId: ProviderSessionId;
-    readonly modelSelection: ModelSelection;
-    readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
-    readonly expectedDriver?: ProviderDriverKind;
-    readonly resumeFromSession?: OrchestrationV2ProviderSession;
-    readonly initialNativeThreadId?: string;
-    readonly initialProviderItemIdentityVersion?: 2;
-  }) => Effect.Effect<ProviderAdapter.ProviderAdapterSessionRuntime, ProviderSessionManagerV2Error>;
+  readonly open: (
+    input: ProviderSessionOpenInput,
+  ) => Effect.Effect<ProviderAdapter.ProviderAdapterSessionRuntime, ProviderSessionManagerV2Error>;
+  /**
+   * Returns a live session for rollback, or opens one only when the provider truncates
+   * conversations natively; non-truncating providers reset lazily on the next turn.
+   */
+  readonly openForRollback: (
+    input: ProviderSessionOpenInput,
+  ) => Effect.Effect<
+    Option.Option<ProviderAdapter.ProviderAdapterSessionRuntime>,
+    ProviderSessionManagerV2Error
+  >;
   /** Refuses, before any workspace change, a session `open` would refuse for its driver. */
   readonly checkCompatible: (input: {
     readonly providerSessionId: ProviderSessionId;
@@ -3609,7 +3623,7 @@ export const layerWithOptions = (
           ),
         );
 
-      return ProviderSessionManagerV2.of({
+      const base = {
         shutdown,
         checkCompatible: Effect.fn("ProviderSessionManagerV2.checkCompatible")(function* (input) {
           const live = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
@@ -4192,6 +4206,52 @@ export const layerWithOptions = (
             ),
             Stream.changes,
           ),
+      } satisfies Omit<ProviderSessionManagerV2Shape, "openForRollback">;
+      return ProviderSessionManagerV2.of({
+        ...base,
+        openForRollback: Effect.fn("ProviderSessionManagerV2.openForRollback")(function* (input) {
+          const shouldOpen = yield* sessionOpen.withLock(
+            input.providerSessionId,
+            Effect.gen(function* () {
+              if ((yield* Ref.get(sessions)).has(sessionKey(input.providerSessionId))) return true;
+              const cwd = input.runtimePolicy.cwd;
+              if (cwd !== null) {
+                const workspaceIsDirectory = yield* fileSystem.stat(cwd).pipe(
+                  Effect.map((stat) => stat.type === "Directory"),
+                  Effect.catch((error) => Effect.succeed(error.reason._tag !== "NotFound")),
+                );
+                if (!workspaceIsDirectory) {
+                  return yield* new ProviderWorkspaceMissingError({
+                    threadId: input.threadId,
+                    cwd,
+                  });
+                }
+              }
+              const target = {
+                providerSessionId: input.providerSessionId,
+                instanceId: input.modelSelection.instanceId,
+                expectedDriver: input.expectedDriver,
+              };
+              const adapter = yield* lookupAdapter(target);
+              yield* checkDriver(target, adapter.driver);
+              const capabilities = yield* adapter.getCapabilities().pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderSessionOpenError({
+                      instanceId: input.modelSelection.instanceId,
+                      providerSessionId: input.providerSessionId,
+                      cause,
+                    }),
+                ),
+              );
+              return (
+                capabilities.checkpointing.providerCanRollbackConversation ||
+                !capabilities.threads.canRollbackThread
+              );
+            }),
+          );
+          return shouldOpen ? Option.some(yield* base.open(input)) : Option.none();
+        }),
       } satisfies ProviderSessionManagerV2Shape);
     }),
   );
